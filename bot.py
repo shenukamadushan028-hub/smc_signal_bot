@@ -20,7 +20,7 @@ def send(text):
     urllib.request.urlopen(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data, timeout=20)
 
 def candles(sym, tf, limit=120):
-    rows = get_json(f"https://api.binance.com/api/v3/klines?symbol={sym}&interval={tf}&limit={limit}")
+    rows = get_json(f"https://data-api.binance.vision/api/v3/klines?symbol={sym}&interval={tf}&limit={limit}")
     return [{"o":float(r[1]),"h":float(r[2]),"l":float(r[3]),"c":float(r[4])} for r in rows[:-1]]
 
 def ema(vals, p=50):
