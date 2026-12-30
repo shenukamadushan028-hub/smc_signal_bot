@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
+STATE_FILE = "state.json"
 
 COINS = ["DOGE","LINK","ADA","XLM","AVAX","NEAR","SUI","APT","ARB","OP",
          "INJ","TIA","SEI","FET","RENDER","AAVE","UNI","LTC","DOT","ATOM",
@@ -12,7 +13,7 @@ COINS = ["DOGE","LINK","ADA","XLM","AVAX","NEAR","SUI","APT","ARB","OP",
          "JUP","PYTH","ENA","ONDO","PENDLE","ETHFI","STRK","TAO","HYPE","W"]
 
 BAD = ["hack","exploit","ban","lawsuit","sec","crash","stolen","fraud","delist"]
-STATS = {"btc":0,"news":0,"sweep":0,"mss":0,"far":0,"score":0,"rr":0,"ok":0,"error":0}
+STATS = {"bias1h":0,"btc":0,"news":0,"sweep":0,"mss":0,"far":0,"score":0,"rr":0,"dup":0,"ok":0,"error":0}
 ERRORS = []
 
 def get(url):
@@ -83,19 +84,59 @@ def bad_news(sym):
             print("news", e)
     return False
 
-def analyze(sym, btc_side, btc_m15):
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {"open": [], "closed": []}
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+def check_open(state):
+    still_open = []
+    for s in state["open"]:
+        try:
+            cs = candles(s["sym"], "5m", 30)
+            hi = max(c["h"] for c in cs[-6:])
+            lo = min(c["l"] for c in cs[-6:])
+            hit = None
+            if s["side"] == "SELL":
+                if hi >= s["sl"]: hit = "SL ❌ -1R"
+                elif lo <= s["tp1"]: hit = "TP1 ✅ +2R"
+            else:
+                if lo <= s["sl"]: hit = "SL ❌ -1R"
+                elif hi >= s["tp1"]: hit = "TP1 ✅ +2R"
+            if hit:
+                send(f"{hit}\n{s['sym']} {s['side']}\nEntry: {s['entry']}\nSL: {s['sl']}\nTP1: {s['tp1']}\nScore: {s['score']}/10")
+                s["result"] = hit
+                s["closed_at"] = datetime.now(timezone.utc).isoformat()
+                state["closed"].append(s)
+            else:
+                still_open.append(s)
+        except Exception as e:
+            print("check", s["sym"], e)
+            still_open.append(s)
+    state["open"] = still_open
+
+def analyze(sym, btc_side, btc_m15, state):
+    if any(s["sym"] == sym for s in state["open"]):
+        STATS["dup"] += 1; return None
+
     h4 = candles(sym, "4h"); h1 = candles(sym, "1h")
     m15 = candles(sym, "15m"); m5 = candles(sym, "5m")
 
     side = structure(h4)
+    if structure(h1) != side:
+        STATS["bias1h"] += 1; return None
     if side != btc_side:
         STATS["btc"] += 1; return None
     if bad_news(sym.replace("USDT","")):
         STATS["news"] += 1; return None
 
-    price = m15[-1]["c"]; score = 4; reasons = ["4H Bias", "BTC Filter"]
-    if structure(h1) == side:
-        score += 1; reasons.append("1H Bias")
+    price = m15[-1]["c"]; score = 5; reasons = ["4H+1H Bias", "BTC Filter"]
 
     hi = max(c["h"] for c in h4[-40:]); lo = min(c["l"] for c in h4[-40:])
     mid = (hi+lo)/2
@@ -132,10 +173,10 @@ def analyze(sym, btc_side, btc_m15):
         score += 1; reasons.append("Volume")
 
     if side == "BUY" and min(c["l"] for c in btc_m15[-5:]) < min(c["l"] for c in btc_m15[-20:-5]) \
-       and min(c["l"] for c in m15[-5:]) > min(c["l"] for c in m15[-20:-5]):
+       and min(c["l"] for c in m5[-5:]) > min(c["l"] for c in m5[-20:-5]):
         score += 1; reasons.append("SMT")
     if side == "SELL" and max(c["h"] for c in btc_m15[-5:]) > max(c["h"] for c in btc_m15[-20:-5]) \
-       and max(c["h"] for c in m15[-5:]) < max(c["h"] for c in m15[-20:-5]):
+       and max(c["h"] for c in m5[-5:]) < max(c["h"] for c in m5[-20:-5]):
         score += 1; reasons.append("SMT")
 
     hour = datetime.now(timezone.utc).hour
@@ -159,10 +200,18 @@ def analyze(sym, btc_side, btc_m15):
         tp2 = targets[0]; tp1 = price - risk*2
 
     STATS["ok"] += 1
+    state["open"].append({
+        "sym": sym, "side": side, "entry": price,
+        "sl": round(sl, 6), "tp1": round(tp1, 6), "tp2": round(tp2, 6),
+        "score": score, "opened_at": datetime.now(timezone.utc).isoformat()
+    })
     icon = "🟢" if side == "BUY" else "🔴"
     strong = " ⭐ STRONG" if score >= 9 else ""
     txt = f"{icon} {sym} {side}{strong}\nScore: {score}/10\nEntry: {price}\nSL: {round(sl,6)}\nTP1: {round(tp1,6)} (1:2)\nTP2: {round(tp2,6)} (Liquidity)\n"
     return txt + "\n".join("✔ "+r for r in reasons)
+
+state = load_state()
+check_open(state)
 
 btc_side = structure(candles("BTCUSDT", "4h"))
 btc_m15 = candles("BTCUSDT", "15m")
@@ -174,19 +223,26 @@ for coin in COINS:
     try:
         if btc_drop < -1.5:
             print("BTC crash filter on"); break
-        result = analyze(sym, btc_side, btc_m15)
+        result = analyze(sym, btc_side, btc_m15, state)
         if result: signals.append(result)
     except Exception as e:
         STATS["error"] += 1; ERRORS.append(coin); print(sym, e)
 
+save_state(state)
+
+wins = sum(1 for s in state["closed"] if "TP1" in s.get("result",""))
+losses = sum(1 for s in state["closed"] if "SL" in s.get("result",""))
 report = (f"\n\nFail una than:\n"
+          f"1H bias wenas: {STATS['bias1h']}\n"
           f"BTC ekata wenas: {STATS['btc']}\n"
           f"Sweep na: {STATS['sweep']}\n"
           f"MSS/FVG na: {STATS['mss']}\n"
           f"FVG eken dura wadi: {STATS['far']}\n"
           f"Score madi: {STATS['score']}\n"
           f"RR madi: {STATS['rr']}\n"
-          f"Error: {STATS['error']} {','.join(ERRORS)}")
+          f"Duplicate: {STATS['dup']}\n"
+          f"Error: {STATS['error']} {','.join(ERRORS)}\n"
+          f"\nOpen: {len(state['open'])} | TP1: {wins} | SL: {losses}")
 
 if signals:
     send("SMC + ICT SIGNALS\nBTC Bias: "+str(btc_side)+"\n\n"+"\n\n".join(signals)+report)
