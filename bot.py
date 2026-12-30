@@ -34,9 +34,11 @@ def structure(cs):
     hl = min(c["l"] for c in new) > min(c["l"] for c in old)
     lh = max(c["h"] for c in new) < max(c["h"] for c in old)
     ll = min(c["l"] for c in new) < min(c["l"] for c in old)
-    if hh and hl: return "BUY"
-    if lh and ll: return "SELL"
-    return None
+    if hh and not ll: return "BUY"
+    if ll and not hh: return "SELL"
+    if hl and not lh: return "BUY"
+    if lh and not hl: return "SELL"
+    return "BUY" if cs[-1]["c"] > (max(c["h"] for c in cs[-24:]) + min(c["l"] for c in cs[-24:]))/2 else "SELL"
 
 def sweep(cs, side):
     # Wick එකෙන් level එක කඩලා, ආපහු ඇතුලට close වෙලාද
