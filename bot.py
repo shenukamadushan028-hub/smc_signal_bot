@@ -3,9 +3,13 @@ from datetime import datetime, timezone
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
-STABLE = {"USDT","USDC","DAI","FDUSD","TUSD","USDE","WBTC","WETH","STETH"}
-GOOD = ["etf","approved","partnership","upgrade","adoption","record","surge","bullish","launch","integration"]
-BAD = ["hack","exploit","ban","lawsuit","sec","crash","bearish","stolen","fraud","delist"]
+
+# ETH, SOL, XRP නැහැ. BTC bias එකට විතරයි
+COINS = ["DOGE","LINK","ADA","XLM","AVAX","NEAR","SUI","APT","ARB","OP",
+         "INJ","TIA","SEI","FET","RENDER","AAVE","UNI","LTC","DOT","ATOM",
+         "MMT","HYPE","MAGMA","ALGO","RIVER","CC","NIGHT","PIEVERSE","AGT"]
+
+BAD = ["hack","exploit","ban","lawsuit","sec","crash","stolen","fraud","delist"]
 
 def get(url):
     req = urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0"})
@@ -19,103 +23,166 @@ def send(text):
     data = urllib.parse.urlencode({"chat_id":CHAT_ID,"text":text}).encode()
     urllib.request.urlopen(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data, timeout=20)
 
-def candles(sym, tf, limit=120):
+def candles(sym, tf, limit=150):
     rows = get_json(f"https://data-api.binance.vision/api/v3/klines?symbol={sym}&interval={tf}&limit={limit}")
-    return [{"o":float(r[1]),"h":float(r[2]),"l":float(r[3]),"c":float(r[4])} for r in rows[:-1]]
+    return [{"o":float(r[1]),"h":float(r[2]),"l":float(r[3]),"c":float(r[4]),"v":float(r[5])} for r in rows[:-1]]
 
-def ema(vals, p=50):
-    k = 2/(p+1); e = vals[0]
-    for v in vals[1:]: e = v*k + e*(1-k)
-    return e
+def structure(cs):
+    # EMA නැහැ, structure එකෙන්මයි: HH+HL = BUY, LH+LL = SELL
+    old, new = cs[-24:-12], cs[-12:]
+    hh = max(c["h"] for c in new) > max(c["h"] for c in old)
+    hl = min(c["l"] for c in new) > min(c["l"] for c in old)
+    lh = max(c["h"] for c in new) < max(c["h"] for c in old)
+    ll = min(c["l"] for c in new) < min(c["l"] for c in old)
+    if hh and hl: return "BUY"
+    if lh and ll: return "SELL"
+    return None
 
-def bias(cs):
-    price = cs[-1]["c"]
-    e = ema([c["c"] for c in cs])
-    hh = max(c["h"] for c in cs[-20:-10]) < max(c["h"] for c in cs[-10:])
-    ll = min(c["l"] for c in cs[-20:-10]) > min(c["l"] for c in cs[-10:])
-    if price > e and hh: return "BUY"
-    if price < e and ll: return "SELL"
-    return "BUY" if price > e else "SELL"
+def sweep(cs, side):
+    # Wick එකෙන් level එක කඩලා, ආපහු ඇතුලට close වෙලාද
+    for i in range(len(cs)-1, len(cs)-13, -1):
+        prior = cs[i-20:i]
+        if side == "BUY":
+            level = min(c["l"] for c in prior)
+            if cs[i]["l"] < level and cs[i]["c"] > level:
+                return i, cs[i]["l"]
+        else:
+            level = max(c["h"] for c in prior)
+            if cs[i]["h"] > level and cs[i]["c"] < level:
+                return i, cs[i]["h"]
+    return None, None
 
-def news_score(name, sym):
-    score = 0; found = []
+def mss_fvg(cs, side, start):
+    # Sweep එකෙන් පස්සේ MSS + Displacement + FVG
+    for i in range(start+1, len(cs)):
+        prior = cs[max(0,i-10):i]
+        body = abs(cs[i]["c"]-cs[i]["o"])
+        avg = sum(abs(c["c"]-c["o"]) for c in cs[i-20:i])/20
+        if avg == 0 or body < avg*1.5:
+            continue
+        if side == "BUY" and cs[i]["c"] > max(c["h"] for c in prior):
+            if i+1 < len(cs) and cs[i+1]["l"] > cs[i-1]["h"]:
+                return i, (cs[i-1]["h"], cs[i+1]["l"]), body/avg, cs[i]["v"]
+        if side == "SELL" and cs[i]["c"] < min(c["l"] for c in prior):
+            if i+1 < len(cs) and cs[i+1]["h"] < cs[i-1]["l"]:
+                return i, (cs[i+1]["h"], cs[i-1]["l"]), body/avg, cs[i]["v"]
+    return None, None, 0, 0
+
+def bad_news(sym):
     for feed in ["https://www.coindesk.com/arc/outboundfeeds/rss/",
                  "https://cointelegraph.com/rss"]:
         try:
-            titles = re.findall(r"<title>(.*?)</title>", get(feed), re.I|re.S)
-            for t in titles:
+            for t in re.findall(r"<title>(.*?)</title>", get(feed), re.I|re.S):
                 low = t.lower()
-                if name.lower() in low or sym.lower() in low:
-                    if any(w in low for w in GOOD): score += 1; found.append("Good news")
-                    if any(w in low for w in BAD): score -= 1; found.append("Bad news")
+                if sym.lower() in low and any(w in low for w in BAD):
+                    return True
         except Exception as e:
             print("news", e)
-    return max(-2, min(2, score)), found[:1]
+    return False
 
-def analyze(sym, name, btc_bias):
-    h4 = candles(sym, "4h"); h1 = candles(sym, "1h"); m15 = candles(sym, "15m")
-    side = bias(h1)
-    if sym != "BTCUSDT" and side != btc_bias:
+def analyze(sym, btc_side, btc_m15):
+    h4 = candles(sym, "4h"); h1 = candles(sym, "1h")
+    m15 = candles(sym, "15m"); m5 = candles(sym, "5m")
+
+    side = structure(h4)
+    if not side or structure(h1) != side:      # 4H + 1H එකම පැත්ත වෙන්න ඕනි
         return None
-    price = m15[-1]["c"]; score = 0; reasons = []
-    if bias(h4) == side: score += 2; reasons.append("4H+1H Bias")
-    else: score += 1; reasons.append("1H Bias")
-    if sym == "BTCUSDT" or side == btc_bias: score += 1; reasons.append("BTC Filter")
-    hi = max(c["h"] for c in h1[-50:]); lo = min(c["l"] for c in h1[-50:])
+    if side != btc_side:                        # BTC filter
+        return None
+    if bad_news(sym.replace("USDT","")):        # News filter
+        return None
+
+    price = m15[-1]["c"]; score = 4; reasons = ["4H+1H Bias", "BTC Filter"]
+
+    hi = max(c["h"] for c in h4[-40:]); lo = min(c["l"] for c in h4[-40:])
     mid = (hi+lo)/2
-    if (side=="BUY" and price<mid) or (side=="SELL" and price>mid):
-        score += 1; reasons.append("Discount" if side=="BUY" else "Premium")
-    recent = m15[-15:]
-    if side=="BUY" and min(c["l"] for c in recent[-5:]) < min(c["l"] for c in recent[:-5]):
-        score += 1; reasons.append("Liquidity Sweep")
-    if side=="SELL" and max(c["h"] for c in recent[-5:]) > max(c["h"] for c in recent[:-5]):
-        score += 1; reasons.append("Liquidity Sweep")
-    fvg = False
-    for i in range(len(m15)-1, len(m15)-7, -1):
-        if side=="BUY" and m15[i]["l"] > m15[i-2]["h"]: fvg = True
-        if side=="SELL" and m15[i]["h"] < m15[i-2]["l"]: fvg = True
-    if fvg: score += 2; reasons.append("15M FVG")
-    body = abs(m15[-1]["c"]-m15[-1]["o"])
-    avg = sum(abs(c["c"]-c["o"]) for c in m15[-20:])/20
-    if body > avg*1.5: score += 1; reasons.append("Displacement")
+    if side == "BUY" and price >= mid: return None
+    if side == "SELL" and price <= mid: return None
+    score += 1; reasons.append("Discount" if side=="BUY" else "Premium")
+
+    i15, extreme = sweep(m15, side)
+    i5, extreme5 = sweep(m5, side)
+    if i15 is None and i5 is None: return None
+    if i15 is not None and i5 is not None:
+        score += 1; reasons.append("5M+15M Sweep")
+    else:
+        reasons.append("15M Sweep" if i15 is not None else "5M Sweep")
+    if extreme is None: extreme = extreme5
+
+    idx, fvg, disp, vol = mss_fvg(m15, side, i15 if i15 is not None else len(m15)-12)
+    if idx is None: return None
+    reasons.append("MSS + Displacement + FVG")
+    if disp >= 2: score += 1; reasons.append("Strong Displacement")
+
+    # Price එක FVG එක ලඟද, නැත්තම් chase වෙනවා
+    zone_lo, zone_hi = min(fvg), max(fvg)
+    gap = zone_hi - zone_lo
+    if price < zone_lo - gap or price > zone_hi + gap:
+        return None
+
+    # Bonus: Volume
+    avg_vol = sum(c["v"] for c in m15[-20:])/20
+    if avg_vol and vol > avg_vol*1.5:
+        score += 1; reasons.append("Volume")
+
+    # Bonus: SMT, BTC එක අලුත් extreme එකක් ගහද්දී coin එක ගහන්නේ නැහැ
+    if side == "BUY" and min(c["l"] for c in btc_m15[-5:]) < min(c["l"] for c in btc_m15[-20:-5]) \
+       and min(c["l"] for c in m15[-5:]) > min(c["l"] for c in m15[-20:-5]):
+        score += 1; reasons.append("SMT")
+    if side == "SELL" and max(c["h"] for c in btc_m15[-5:]) > max(c["h"] for c in btc_m15[-20:-5]) \
+       and max(c["h"] for c in m15[-5:]) < max(c["h"] for c in m15[-20:-5]):
+        score += 1; reasons.append("SMT")
+
+    # Bonus: Killzone
     hour = datetime.now(timezone.utc).hour
     if hour in range(7,11) or hour in range(13,17):
         score += 1; reasons.append("Killzone")
-    ns, nf = news_score(name, sym.replace("USDT",""))
-    if side=="BUY": score += ns
-    else: score -= ns
-    reasons += nf
-    if score < 7 or not fvg:
-        return None
-    if side=="BUY":
-        sl = min(c["l"] for c in m15[-12:]); risk = price-sl
-        tp1, tp2 = price+risk*2, price+risk*3
-    else:
-        sl = max(c["h"] for c in m15[-12:]); risk = sl-price
-        tp1, tp2 = price-risk*2, price-risk*3
-    icon = "🟢" if side=="BUY" else "🔴"
-    txt = f"{icon} {sym} {side}  Score: {score}/10\nEntry: {price}\nSL: {sl}\nTP1: {tp1} (1:2)\nTP2: {tp2} (1:3)\n"
-    txt += "\n".join("✔ "+r for r in reasons)
-    return txt
 
-btc_bias = bias(candles("BTCUSDT","1h"))
-coins = get_json("https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=30&page=1")
-picked = []
-for coin in coins:
-    s = coin["symbol"].upper()
-    if s not in STABLE: picked.append((s+"USDT", coin["name"]))
-    if len(picked)==20: break
+    if score < 7:
+        return None
+
+    # SL sweep එකට එහායින්, TP ඊලඟ liquidity එකට
+    if side == "BUY":
+        sl = extreme * 0.999; risk = price - sl
+        targets = sorted(c["h"] for c in h1[-60:] if c["h"] > price)
+        if not targets: return None
+        tp2 = targets[-1]
+        if tp2 - price < risk*2: return None
+        tp1 = price + risk*2
+    else:
+        sl = extreme * 1.001; risk = sl - price
+        targets = sorted(c["l"] for c in h1[-60:] if c["l"] < price)
+        if not targets: return None
+        tp2 = targets[0]
+        if price - tp2 < risk*2: return None
+        tp1 = price - risk*2
+
+    icon = "🟢" if side == "BUY" else "🔴"
+    strong = " ⭐ STRONG" if score >= 9 else ""
+    txt = f"{icon} {sym} {side}{strong}\nScore: {score}/10\nEntry: {price}\nSL: {round(sl,6)}\nTP1: {round(tp1,6)} (1:2)\nTP2: {round(tp2,6)} (Liquidity)\n"
+    return txt + "\n".join("✔ "+r for r in reasons)
+
+btc_h4 = candles("BTCUSDT", "4h"); btc_h1 = candles("BTCUSDT", "1h")
+btc_side = structure(btc_h4) or structure(btc_h1)
+btc_m15 = candles("BTCUSDT", "15m")
+
+# BTC එක එකපාර වැටුනොත් long නවත්තනවා
+btc_drop = (btc_m15[-1]["c"] - btc_m15[-2]["c"]) / btc_m15[-2]["c"] * 100
 
 signals = []
-for sym, name in picked:
+for coin in COINS:
+    sym = coin + "USDT"
     try:
-        result = analyze(sym, name, btc_bias)
+        if btc_drop < -1.5:
+            print("BTC crash filter on")
+            break
+        result = analyze(sym, btc_side, btc_m15)
         if result: signals.append(result)
     except Exception as e:
-        print(sym, e)
+        print(sym, e)   # Binance එකේ නැති coin මෙතන skip වෙනවා
 
 if signals:
-    send("SMC + ICT SIGNALS\nBTC Bias: "+btc_bias+"\n\n"+"\n\n".join(signals))
+    send("SMC + ICT SIGNALS\nBTC Bias: "+str(btc_side)+"\n\n"+"\n\n".join(signals))
 else:
-    send(f"Scan kala machan.\nBTC Bias: {btc_bias}\nCoins {len(picked)}k baluwa, Score 7+ setup ekak na.")
+    send(f"Scan kala machan.\nBTC Bias: {btc_side}\nCoins {len(COINS)}k baluwa, Score 7+ setup ekak na.")
 print("Done")
