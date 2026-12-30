@@ -6,10 +6,14 @@ CHAT_ID = os.environ["CHAT_ID"]
 
 COINS = ["DOGE","LINK","ADA","XLM","AVAX","NEAR","SUI","APT","ARB","OP",
          "INJ","TIA","SEI","FET","RENDER","AAVE","UNI","LTC","DOT","ATOM",
-         "MMT","HYPE","MAGMA","ALGO","RIVER","CC","NIGHT","PIEVERSE","AGT"]
+         "ALGO","TRX","BCH","FIL","ETC","ICP","HBAR","VET","THETA","SAND",
+         "MANA","AXS","GALA","IMX","LDO","CRV","SNX","COMP","SUSHI","1INCH",
+         "ZIL","ENJ","CHZ","BAT","ZRX","PEPE","SHIB","WIF","BONK","FLOKI",
+         "JUP","PYTH","ENA","ONDO","PENDLE","ETHFI","STRK","TAO","HYPE","W"]
 
 BAD = ["hack","exploit","ban","lawsuit","sec","crash","stolen","fraud","delist"]
-STATS = {"bias":0,"btc":0,"news":0,"sweep":0,"mss":0,"far":0,"score":0,"rr":0,"ok":0,"error":0}
+STATS = {"btc":0,"news":0,"sweep":0,"mss":0,"far":0,"score":0,"rr":0,"ok":0,"error":0}
+ERRORS = []
 
 def get(url):
     req = urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0"})
@@ -84,14 +88,14 @@ def analyze(sym, btc_side, btc_m15):
     m15 = candles(sym, "15m"); m5 = candles(sym, "5m")
 
     side = structure(h4)
-    if structure(h1) != side:
-        STATS["bias"] += 1; return None
     if side != btc_side:
         STATS["btc"] += 1; return None
     if bad_news(sym.replace("USDT","")):
         STATS["news"] += 1; return None
 
-    price = m15[-1]["c"]; score = 4; reasons = ["4H+1H Bias", "BTC Filter"]
+    price = m15[-1]["c"]; score = 4; reasons = ["4H Bias", "BTC Filter"]
+    if structure(h1) == side:
+        score += 1; reasons.append("1H Bias")
 
     hi = max(c["h"] for c in h4[-40:]); lo = min(c["l"] for c in h4[-40:])
     mid = (hi+lo)/2
@@ -169,20 +173,19 @@ for coin in COINS:
         result = analyze(sym, btc_side, btc_m15)
         if result: signals.append(result)
     except Exception as e:
-        STATS["error"] += 1; print(sym, e)
+        STATS["error"] += 1; ERRORS.append(coin); print(sym, e)
 
 report = (f"\n\nFail una than:\n"
-          f"4H/1H bias wenas: {STATS['bias']}\n"
           f"BTC ekata wenas: {STATS['btc']}\n"
           f"Sweep na: {STATS['sweep']}\n"
           f"MSS/FVG na: {STATS['mss']}\n"
           f"FVG eken dura wadi: {STATS['far']}\n"
           f"Score madi: {STATS['score']}\n"
           f"RR madi: {STATS['rr']}\n"
-          f"Error: {STATS['error']}")
+          f"Error: {STATS['error']} {','.join(ERRORS)}")
 
 if signals:
     send("SMC + ICT SIGNALS\nBTC Bias: "+str(btc_side)+"\n\n"+"\n\n".join(signals)+report)
 else:
     send(f"Scan kala machan.\nBTC Bias: {btc_side}\nCoins {len(COINS)}k baluwa, Score 6+ setup ekak na."+report)
-print("Done", STATS)
+print("Done", STATS, ERRORS)
