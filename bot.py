@@ -60,7 +60,7 @@ def mss_fvg(cs, side, start):
         prior = cs[max(0,i-10):i]
         body = abs(cs[i]["c"]-cs[i]["o"])
         avg = sum(abs(c["c"]-c["o"]) for c in cs[i-20:i])/20
-        if avg == 0 or body < avg*1.5:
+        if avg == 0 or body < avg*1.2:
             continue
         if side == "BUY" and cs[i]["c"] > max(c["h"] for c in prior):
             if i+1 < len(cs) and cs[i+1]["l"] > cs[i-1]["h"]:
@@ -98,9 +98,8 @@ def analyze(sym, btc_side, btc_m15):
 
     hi = max(c["h"] for c in h4[-40:]); lo = min(c["l"] for c in h4[-40:])
     mid = (hi+lo)/2
-    if side == "BUY" and price >= mid: return None
-    if side == "SELL" and price <= mid: return None
-    score += 1; reasons.append("Discount" if side=="BUY" else "Premium")
+    if (side == "BUY" and price < mid) or (side == "SELL" and price > mid):
+        score += 1; reasons.append("Discount" if side=="BUY" else "Premium")
 
     i15, extreme = sweep(m15, side)
     i5, extreme5 = sweep(m5, side)
@@ -119,7 +118,7 @@ def analyze(sym, btc_side, btc_m15):
     # Price එක FVG එක ලඟද, නැත්තම් chase වෙනවා
     zone_lo, zone_hi = min(fvg), max(fvg)
     gap = zone_hi - zone_lo
-    if price < zone_lo - gap or price > zone_hi + gap:
+    if price < zone_lo - gap*3 or price > zone_hi + gap*3:
         return None
 
     # Bonus: Volume
@@ -140,7 +139,7 @@ def analyze(sym, btc_side, btc_m15):
     if hour in range(7,11) or hour in range(13,17):
         score += 1; reasons.append("Killzone")
 
-    if score < 7:
+    if score < 6:
         return None
 
     # SL sweep එකට එහායින්, TP ඊලඟ liquidity එකට
@@ -186,5 +185,5 @@ for coin in COINS:
 if signals:
     send("SMC + ICT SIGNALS\nBTC Bias: "+str(btc_side)+"\n\n"+"\n\n".join(signals))
 else:
-    send(f"Scan kala machan.\nBTC Bias: {btc_side}\nCoins {len(COINS)}k baluwa, Score 7+ setup ekak na.")
+    send(f"Scan kala machan.\nBTC Bias: {btc_side}\nCoins {len(COINS)}k baluwa, Score 6+ setup ekak na.")
 print("Done")
