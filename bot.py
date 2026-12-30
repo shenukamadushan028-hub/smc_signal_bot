@@ -44,7 +44,7 @@ def structure(cs):
     return "BUY" if cs[-1]["c"] > (max(c["h"] for c in cs[-24:]) + min(c["l"] for c in cs[-24:]))/2 else "SELL"
 
 def sweep(cs, side):
-    for i in range(len(cs)-1, len(cs)-13, -1):
+    for i in range(len(cs)-1, len(cs)-17, -1):
         prior = cs[i-20:i]
         if side == "BUY":
             level = min(c["l"] for c in prior)
@@ -112,10 +112,14 @@ def analyze(sym, btc_side, btc_m15):
         reasons.append("15M Sweep" if i15 is not None else "5M Sweep")
     if extreme is None: extreme = extreme5
 
-    idx, fvg, disp, vol = mss_fvg(m15, side, i15 if i15 is not None else len(m15)-12)
+    idx, fvg, disp, vol = mss_fvg(m15, side, i15 if i15 is not None else len(m15)-16)
+    tf_used = "15M"
+    if idx is None:
+        idx, fvg, disp, vol = mss_fvg(m5, side, i5 if i5 is not None else len(m5)-30)
+        tf_used = "5M"
     if idx is None:
         STATS["mss"] += 1; return None
-    reasons.append("MSS + Displacement + FVG")
+    reasons.append(tf_used + " MSS + Displacement + FVG")
     if disp >= 2: score += 1; reasons.append("Strong Displacement")
 
     zone_lo, zone_hi = min(fvg), max(fvg)
