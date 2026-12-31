@@ -124,6 +124,11 @@ def check_open(state):
 def analyze(sym, btc_side, btc_m15, state):
     if any(s["sym"] == sym for s in state["open"]):
         STATS["dup"] += 1; return None
+    for s in state["closed"]:
+        if s["sym"] == sym and s.get("closed_at"):
+            closed = datetime.fromisoformat(s["closed_at"])
+            if (datetime.now(timezone.utc) - closed).total_seconds() < 4*3600:
+                STATS["dup"] += 1; return None
 
     h4 = candles(sym, "4h"); h1 = candles(sym, "1h")
     m15 = candles(sym, "15m"); m5 = candles(sym, "5m")
@@ -183,7 +188,7 @@ def analyze(sym, btc_side, btc_m15, state):
     if hour in range(7,11) or hour in range(13,17):
         score += 1; reasons.append("Killzone")
 
-    if score < 6:
+    if score < 7:
         STATS["score"] += 1; return None
 
     if side == "BUY":
@@ -230,6 +235,16 @@ for coin in COINS:
 
 save_state(state)
 
+by_score = {}
+for s in state["closed"]:
+    sc = s.get("score", 0)
+    by_score.setdefault(sc, [0, 0])
+    if "TP1" in s.get("result", ""): by_score[sc][0] += 1
+    else: by_score[sc][1] += 1
+score_report = "\n".join(
+    f"Score {sc}: TP {w} / SL {l} = {w*2-l:+d}R"
+    for sc, (w, l) in sorted(by_score.items()))
+
 wins = sum(1 for s in state["closed"] if "TP1" in s.get("result",""))
 losses = sum(1 for s in state["closed"] if "SL" in s.get("result",""))
 report = (f"\n\nFail una than:\n"
@@ -242,10 +257,10 @@ report = (f"\n\nFail una than:\n"
           f"RR madi: {STATS['rr']}\n"
           f"Duplicate: {STATS['dup']}\n"
           f"Error: {STATS['error']} {','.join(ERRORS)}\n"
-          f"\nOpen: {len(state['open'])} | TP1: {wins} | SL: {losses}")
+          f"\nOpen: {len(state['open'])} | TP1: {wins} | SL: {losses}\n{score_report}")
 
 if signals:
     send("SMC + ICT SIGNALS\nBTC Bias: "+str(btc_side)+"\n\n"+"\n\n".join(signals)+report)
 else:
-    send(f"Scan kala machan.\nBTC Bias: {btc_side}\nCoins {len(COINS)}k baluwa, Score 6+ setup ekak na."+report)
+    send(f"Scan kala machan.\nBTC Bias: {btc_side}\nCoins {len(COINS)}k baluwa, Score 7+ setup ekak na."+report)
 print("Done", STATS, ERRORS)
