@@ -188,7 +188,7 @@ def analyze(sym, btc_side, btc_m15, state):
     if hour in range(7,11) or hour in range(13,17):
         score += 1; reasons.append("Killzone")
 
-    if score < 7:
+    if score < 8:
         STATS["score"] += 1; return None
 
     if side == "BUY":
@@ -262,5 +262,5 @@ report = (f"\n\nFail una than:\n"
 if signals:
     send("SMC + ICT SIGNALS\nBTC Bias: "+str(btc_side)+"\n\n"+"\n\n".join(signals)+report)
 else:
-    send(f"Scan kala machan.\nBTC Bias: {btc_side}\nCoins {len(COINS)}k baluwa, Score 7+ setup ekak na."+report)
+    send(f"Scan kala machan.\nBTC Bias: {btc_side}\nCoins {len(COINS)}k baluwa, Score 8+ setup ekak na."+report)
 print("Done", STATS, ERRORS)
