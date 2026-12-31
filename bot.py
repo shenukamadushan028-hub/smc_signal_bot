@@ -192,13 +192,15 @@ def analyze(sym, btc_side, btc_m15, state):
         STATS["score"] += 1; return None
 
     if side == "BUY":
-        sl = extreme * 0.999; risk = price - sl
+        sl = min(extreme * 0.999, price * 0.9965)
+        risk = price - sl
         targets = sorted(c["h"] for c in h1[-60:] if c["h"] > price)
         if not targets or targets[-1] - price < risk*2:
             STATS["rr"] += 1; return None
         tp2 = targets[-1]; tp1 = price + risk*2
     else:
-        sl = extreme * 1.001; risk = sl - price
+        sl = max(extreme * 1.001, price * 1.0035)
+        risk = sl - price
         targets = sorted(c["l"] for c in h1[-60:] if c["l"] < price)
         if not targets or price - targets[0] < risk*2:
             STATS["rr"] += 1; return None
