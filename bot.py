@@ -1,11 +1,15 @@
 import os, json, re
 import urllib.request, urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 STATE_FILE = "state.json"
 MAX_OPEN = 3
+MIN_SCORE = 8
+MIN_SL = 0.005
+MAX_SL = 0.03
+MAX_DAY = 3
 
 COINS = ["DOGE","LINK","ADA","XLM","AVAX","NEAR","SUI","APT","ARB","OP",
 "INJ","TIA","SEI","FET","RENDER","AAVE","UNI","LTC","DOT","ATOM",
@@ -17,7 +21,8 @@ COINS = ["DOGE","LINK","ADA","XLM","AVAX","NEAR","SUI","APT","ARB","OP",
 BAD = ["hack","exploit","ban","lawsuit","sec","crash",
 "stolen","fraud","delist"]
 STATS = {"bias1h":0,"btc":0,"news":0,"sweep":0,"mss":0,
-"far":0,"score":0,"rr":0,"dup":0,"ok":0,"error":0}
+"far":0,"score":0,"rr":0,"dup":0,"ok":0,"error":0,
+"ema":0,"rsi":0,"vwap":0,"sr":0,"neutral":0}
 ERRORS = []
 
 def get(url):
@@ -61,19 +66,59 @@ def structure(cs):
     hl = min(c["l"] for c in new) > min(c["l"] for c in old)
     lh = max(c["h"] for c in new) < max(c["h"] for c in old)
     ll = min(c["l"] for c in new) < min(c["l"] for c in old)
+    if hh and hl:
+        return "BUY"
+    if lh and ll:
+        return "SELL"
     if hh and not ll:
         return "BUY"
     if ll and not hh:
         return "SELL"
-    if hl and not lh:
-        return "BUY"
-    if lh and not hl:
-        return "SELL"
-    hi = max(c["h"] for c in cs[-24:])
-    lo = min(c["l"] for c in cs[-24:])
-    if cs[-1]["c"] > (hi + lo) / 2:
-        return "BUY"
-    return "SELL"
+    return None
+
+def ema(cs, period=50):
+    k = 2 / (period + 1)
+    val = cs[0]["c"]
+    for c in cs[1:]:
+        val = c["c"] * k + val * (1 - k)
+    return val
+
+def rsi(cs, period=14):
+    gains = []
+    losses = []
+    for i in range(1, len(cs)):
+        d = cs[i]["c"] - cs[i-1]["c"]
+        gains.append(max(d, 0))
+        losses.append(max(-d, 0))
+    avg_g = sum(gains[-period:]) / period
+    avg_l = sum(losses[-period:]) / period
+    if avg_l == 0:
+        return 100.0
+    return 100 - 100 / (1 + avg_g / avg_l)
+
+def vwap(cs):
+    data = cs[-96:]
+    total = 0
+    vol = 0
+    for c in data:
+        total += (c["h"] + c["l"] + c["c"]) / 3 * c["v"]
+        vol += c["v"]
+    if vol == 0:
+        return cs[-1]["c"]
+    return total / vol
+
+def near_sr(h1, price, side):
+    if side == "BUY":
+        levels = [c["h"] for c in h1[-60:]
+            if c["h"] > price]
+        if not levels:
+            return False
+        return (min(levels) - price) / price < 0.01
+    levels = [c["l"] for c in h1[-60:]
+        if c["l"] < price]
+    if not levels:
+        return False
+    return (price - max(levels)) / price < 0.01
 
 def sweep(cs, side):
     for i in range(len(cs)-1, len(cs)-17, -1):
@@ -109,6 +154,36 @@ def mss_fvg(cs, side, start):
                         fvg = (cs[i+1]["h"], cs[i-1]["l"])
                         return i, fvg, body/avg, cs[i]["v"]
     return None, None, 0, 0
+
+def candle_confirm(cs, side):
+    prev = cs[-2]
+    last = cs[-1]
+    body = abs(last["c"] - last["o"])
+    if side == "BUY":
+        engulf = last["c"] > last["o"]
+        engulf = engulf and last["c"] >= prev["o"]
+        engulf = engulf and last["o"] <= prev["c"]
+        wick = min(last["o"], last["c"]) - last["l"]
+        return engulf or wick > body * 2
+    engulf = last["c"] < last["o"]
+    engulf = engulf and last["c"] <= prev["o"]
+    engulf = engulf and last["o"] >= prev["c"]
+    wick = last["h"] - max(last["o"], last["c"])
+    return engulf or wick > body * 2
+
+def order_block(cs, side, fvg):
+    zone_lo = min(fvg)
+    zone_hi = max(fvg)
+    for c in cs[-30:]:
+        overlap = c["l"] <= zone_hi
+        overlap = overlap and c["h"] >= zone_lo
+        if not overlap:
+            continue
+        if side == "BUY" and c["c"] < c["o"]:
+            return True
+        if side == "SELL" and c["c"] > c["o"]:
+            return True
+    return False
 
 def bad_news(sym):
     feeds = ["https://www.coindesk.com/arc/outboundfeeds/rss/",
@@ -177,10 +252,40 @@ def check_open(state):
             still_open.append(s)
     state["open"] = still_open
 
+def discipline_block(state):
+    now = datetime.now(timezone.utc)
+    today = now.date()
+    opened = 0
+    for s in state["open"] + state["closed"]:
+        day = datetime.fromisoformat(s["opened_at"]).date()
+        if day == today:
+            opened += 1
+    if opened >= MAX_DAY:
+        return "Ada trades 3k iwaraai"
+    r_today = 0
+    for s in state["closed"]:
+        if not s.get("closed_at"):
+            continue
+        day = datetime.fromisoformat(s["closed_at"]).date()
+        if day == today:
+            if "TP1" in s.get("result", ""):
+                r_today += 2
+            else:
+                r_today -= 1
+    if r_today <= -3:
+        return "Ada -3R, nawaththanawa"
+    last_two = state["closed"][-2:]
+    if len(last_two) == 2:
+        both_sl = all("SL" in s.get("result", "")
+            for s in last_two)
+        if both_sl:
+            last = datetime.fromisoformat(
+                last_two[-1]["closed_at"])
+            if now - last < timedelta(hours=4):
+                return "Piliwelata SL 2k, cooldown"
+    return None
+
 def analyze(sym, btc_side, btc_m15, state):
-    if len(state["open"]) >= MAX_OPEN:
-        STATS["dup"] += 1
-        return None
     if any(s["sym"] == sym for s in state["open"]):
         STATS["dup"] += 1
         return None
@@ -193,9 +298,12 @@ def analyze(sym, btc_side, btc_m15, state):
                 return None
     h4 = candles(sym, "4h")
     h1 = candles(sym, "1h")
-    m15 = candles(sym, "15m")
+    m15 = candles(sym, "15m", 200)
     m5 = candles(sym, "5m")
     side = structure(h4)
+    if side is None:
+        STATS["neutral"] += 1
+        return None
     if structure(h1) != side:
         STATS["bias1h"] += 1
         return None
@@ -206,8 +314,33 @@ def analyze(sym, btc_side, btc_m15, state):
         STATS["news"] += 1
         return None
     price = price_now(sym)
+    e50 = ema(h1, 50)
+    if side == "BUY" and price < e50:
+        STATS["ema"] += 1
+        return None
+    if side == "SELL" and price > e50:
+        STATS["ema"] += 1
+        return None
+    r = rsi(h1)
+    if side == "BUY" and r > 70:
+        STATS["rsi"] += 1
+        return None
+    if side == "SELL" and r < 30:
+        STATS["rsi"] += 1
+        return None
+    vw = vwap(m15)
+    if side == "BUY" and price < vw:
+        STATS["vwap"] += 1
+        return None
+    if side == "SELL" and price > vw:
+        STATS["vwap"] += 1
+        return None
+    if near_sr(h1, price, side):
+        STATS["sr"] += 1
+        return None
     score = 5
-    reasons = ["4H+1H Bias", "BTC Filter"]
+    reasons = ["4H+1H Bias", "BTC 4H+1H",
+        "EMA50+VWAP+RSI"]
     hi = max(c["h"] for c in h4[-40:])
     lo = min(c["l"] for c in h4[-40:])
     mid = (hi + lo) / 2
@@ -247,6 +380,11 @@ def analyze(sym, btc_side, btc_m15, state):
     if disp >= 2:
         score += 1
         reasons.append("Strong Displacement")
+    if order_block(vol_cs, side, fvg):
+        reasons.append("Order Block")
+    if candle_confirm(m5, side):
+        score += 1
+        reasons.append("Candlestick Confirm")
     zone_lo = min(fvg)
     zone_hi = max(fvg)
     gap = zone_hi - zone_lo
@@ -280,24 +418,31 @@ def analyze(sym, btc_side, btc_m15, state):
     if hour in range(7, 11) or hour in range(13, 17):
         score += 1
         reasons.append("Killzone")
-    if score < 8:
+    score = min(score, 10)
+    if score < MIN_SCORE:
         STATS["score"] += 1
         return None
     if side == "BUY":
-        sl = min(extreme * 0.999, price * 0.9965)
+        sl = extreme * 0.999
         risk = price - sl
         targets = sorted(c["h"] for c in h1[-60:]
             if c["h"] > price)
+        if risk / price < MIN_SL or risk / price > MAX_SL:
+            STATS["rr"] += 1
+            return None
         if not targets or targets[-1] - price < risk * 2:
             STATS["rr"] += 1
             return None
         tp2 = targets[-1]
         tp1 = price + risk * 2
     else:
-        sl = max(extreme * 1.001, price * 1.0035)
+        sl = extreme * 1.001
         risk = sl - price
         targets = sorted(c["l"] for c in h1[-60:]
             if c["l"] < price)
+        if risk / price < MIN_SL or risk / price > MAX_SL:
+            STATS["rr"] += 1
+            return None
         if not targets or price - targets[0] < risk * 2:
             STATS["rr"] += 1
             return None
@@ -316,6 +461,7 @@ def analyze(sym, btc_side, btc_m15, state):
     txt += "\nScore: " + str(score) + "/10"
     txt += "\nEntry: " + str(price) + " (Market)"
     txt += "\nSL: " + str(round(sl, 6))
+    txt += " (" + format(risk/price*100, ".2f") + "%)"
     txt += "\nTP1: " + str(round(tp1, 6)) + " (1:2)"
     txt += "\nTP2: " + str(round(tp2, 6)) + " (Liquidity)\n"
     txt += "\n".join("✔ " + r for r in reasons)
@@ -323,26 +469,35 @@ def analyze(sym, btc_side, btc_m15, state):
 
 state = load_state()
 check_open(state)
-btc_side = structure(candles("BTCUSDT", "4h"))
+btc_4h = structure(candles("BTCUSDT", "4h"))
+btc_1h = structure(candles("BTCUSDT", "1h"))
+btc_side = None
+if btc_4h is not None and btc_4h == btc_1h:
+    btc_side = btc_4h
 btc_m15 = candles("BTCUSDT", "15m")
 btc_drop = (btc_m15[-1]["c"] - btc_m15[-2]["c"])
 btc_drop = btc_drop / btc_m15[-2]["c"] * 100
 signals = []
-for coin in COINS:
-    if len(state["open"]) >= MAX_OPEN:
-        break
-    sym = coin + "USDT"
-    try:
-        if btc_drop < -1.5:
-            print("BTC crash filter on")
+block = discipline_block(state)
+if block:
+    print(block)
+elif btc_side is None:
+    print("BTC neutral")
+elif btc_drop < -1.5:
+    print("BTC crash filter on")
+else:
+    for coin in COINS:
+        if len(state["open"]) >= MAX_OPEN:
             break
-        result = analyze(sym, btc_side, btc_m15, state)
-        if result:
-            signals.append(result)
-    except Exception as e:
-        STATS["error"] += 1
-        ERRORS.append(coin)
-        print(sym, e)
+        sym = coin + "USDT"
+        try:
+            result = analyze(sym, btc_side, btc_m15, state)
+            if result:
+                signals.append(result)
+        except Exception as e:
+            STATS["error"] += 1
+            ERRORS.append(coin)
+            print(sym, e)
 save_state(state)
 by_score = {}
 for s in state["closed"]:
@@ -365,13 +520,18 @@ wins = sum(1 for s in state["closed"]
 losses = sum(1 for s in state["closed"]
     if "SL" in s.get("result", ""))
 report = "\n\nFail una than:"
+report += "\nNeutral: " + str(STATS["neutral"])
 report += "\n1H bias wenas: " + str(STATS["bias1h"])
 report += "\nBTC ekata wenas: " + str(STATS["btc"])
+report += "\nEMA50: " + str(STATS["ema"])
+report += " | VWAP: " + str(STATS["vwap"])
+report += " | RSI: " + str(STATS["rsi"])
+report += " | S/R laga: " + str(STATS["sr"])
 report += "\nSweep na: " + str(STATS["sweep"])
 report += "\nMSS/FVG na: " + str(STATS["mss"])
 report += "\nFVG eken dura wadi: " + str(STATS["far"])
 report += "\nScore madi: " + str(STATS["score"])
-report += "\nRR madi: " + str(STATS["rr"])
+report += "\nRR / SL dura: " + str(STATS["rr"])
 report += "\nDuplicate: " + str(STATS["dup"])
 report += "\nError: " + str(STATS["error"])
 report += " " + ",".join(ERRORS)
@@ -379,12 +539,20 @@ report += "\n\nOpen: " + str(len(state["open"]))
 report += " | TP1: " + str(wins)
 report += " | SL: " + str(losses)
 report += "\n" + score_report
-if signals:
-    msg = "SMC + ICT SIGNALS\nBTC Bias: " + str(btc_side)
+if btc_side:
+    btc_label = btc_side
+else:
+    btc_label = "NEUTRAL (4H=" + str(btc_4h)
+    btc_label += " 1H=" + str(btc_1h) + ")"
+if block:
+    send("Discipline: " + block
+        + "\nBTC Bias: " + btc_label + report)
+elif signals:
+    msg = "SMC + ICT SIGNALS v2\nBTC Bias: " + btc_label
     msg += "\n\n" + "\n\n".join(signals) + report
     send(msg)
 else:
-    msg = "Scan kala machan.\nBTC Bias: " + str(btc_side)
+    msg = "Scan kala machan.\nBTC Bias: " + btc_label
     msg += "\nCoins " + str(len(COINS))
     msg += "k baluwa, Score 8+ setup ekak na." + report
     send(msg)
